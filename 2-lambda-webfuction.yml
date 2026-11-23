@@ -1,0 +1,384 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: >
+  Monolithic application (e.g. Next.js) on a single Lambda Web Function (IamAuth endpoint)
+  + CloudFront Distribution + OAC. Connects to Aurora DSQL.
+
+# ---------------------------------------------------------------------------
+# 構成
+#   ブラウザ → CloudFront (HTTPS, 独自ドメイン) → OAC (SigV4 署名) → Web Function エンドポイント (IamAuth) → アプリ → Aurora DSQL
+#
+#   - 認証・セッションはアプリが実装する (Cognito は使わない)。セッションは DB (DSQL) に保存する想定。
+#     Web Function にはセッションアフィニティがなく、リクエストは別の実行環境に届くため、メモリ上のセッションは使えない。
+#   - CloudFront のビヘイビア:
+#       /_next/static/*  : CachingOptimized (ハッシュ付きの静的ファイル。Next.js が immutable の Cache-Control を付ける)
+#       それ以外         : CachingDisabled (SSR / API ルート。Cookie ベースのセッションを使うため、キャッシュしない)
+#   - ビューアの Host ヘッダはオリジンに転送されない (転送すると Web Function エンドポイントが 404 を返す)。
+#     アプリが絶対 URL を作るときは、Host ではなく環境変数 APP_ORIGIN を使う。詳細は README.md。
+# ---------------------------------------------------------------------------
+
+Parameters:
+
+  AppName:
+    Type: String
+    Description: Name used for the Lambda Web Function, IAM role, log bucket, CloudFront and OAC. Lowercase letters, numbers and hyphens only.
+    AllowedPattern: ^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$
+    ConstraintDescription: 3-32 characters. Lowercase letters, numbers and hyphens only (S3 bucket name rules).
+    Default: "app1"
+
+  CodeBucket:
+    Type: String
+    Description: >
+      S3 bucket that holds the deployment package (.zip). Output BucketName of 0-s3-codebucket.yml ("bucket-code-<AWS Account ID>" by default).
+      Versioning must be enabled and the bucket policy must allow lambda.amazonaws.com to s3:GetObject / s3:GetObjectVersion.
+    Default: "bucket-code-xxxxxxxxxxxx"
+
+  CodeKey:
+    Type: String
+    Description: S3 object key of the deployment package (.zip). index.js must be at the root unless the runtime entry point is configured otherwise.
+    Default: "app/app1.zip"
+
+  CodeObjectVersion:
+    Type: String
+    Description: S3 object version ID of the deployment package. If "", the latest version at revision creation time is used. Change this value to deploy new code.
+    Default: ""
+
+  MaxConcurrencyPerEnvironment:
+    Type: Number
+    Description: Max concurrent requests handled by one execution environment (1-128). Lower it to limit the number of DB connections.
+    MinValue: 1
+    MaxValue: 128
+    Default: 64
+
+  TimeoutSeconds:
+    Type: Number
+    Description: Max time (seconds) per request (3-900).
+    MinValue: 3
+    MaxValue: 900
+    Default: 300
+
+  NodeEnv:
+    Type: String
+    Description: Node.js ENV - development | test | production
+    AllowedValues: [development, test, production]
+    Default: "production"
+
+  TimeZone:
+    Type: String
+    Description: Time zone of the application (TZ environment variable).
+    Default: "Asia/Tokyo"
+
+  AcmCertificateArn:
+    Type: String
+    Description: >
+      ACM Certificate ARN for CloudFront - *.example.com.
+      CloudFront only accepts certificates issued in us-east-1, regardless of the Region this stack is created in.
+      If "", CloudFront Default Cert (*.cloudfront.net) enabled.
+    Default: "arn:aws:acm:us-east-1:xxxxxxxxxxxx:certificate/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+
+  DistributionCNAME:
+    Type: String
+    Description: CNAME for CloudFront distribution. If "", no alias is set. A certificate (AcmCertificateArn) that covers this name is required.
+    Default: "app1.example.com"
+
+  AppOrigin:
+    Type: String
+    Description: >
+      Public origin URL of the application (APP_ORIGIN). Use it to build absolute URLs (redirects, callbacks, emails),
+      because the viewer's Host header is not forwarded to the application. If "", the environment variable is disabled.
+    Default: "https://app1.example.com"
+
+  SessionSecret:
+    Type: String
+    Description: >
+      Secret for encrypting / signing the session cookie (SESSION_SECRET). 64-char hex string = 32 bytes.
+      Generate with 'openssl rand -hex 32'. No default (required).
+    NoEcho: true
+    AllowedPattern: ^[0-9a-fA-F]{64}$
+
+  DSQLStackName:
+    Type: String
+    Description: >
+      Name of the stack created from 1-dsql.yml.
+      The cluster endpoint and the connect policy ARN are imported from its exports
+      ("<StackName>-ClusterEndpoint", "<StackName>-ConnectPolicyArn").
+
+  DSQLClusterUser:
+    Type: String
+    Description: >
+      DB user of the application (DSQL_CLUSTER_USER). The user must be mapped to the execution role of this function
+      with "AWS IAM GRANT" (see README.md). The "admin" user needs the DbConnectAdmin policy, so do not use it for the application.
+    MinLength: 1
+    Default: "app_user"
+
+Conditions:
+  HasCodeObjectVersion: !Not [!Equals [!Ref CodeObjectVersion, ""]]
+  HasAcmCertificate: !Not [!Equals [!Ref AcmCertificateArn, ""]]
+  HasDistributionCNAME: !Not [!Equals [!Ref DistributionCNAME, ""]]
+  HasAppOrigin: !Not [!Equals [!Ref AppOrigin, ""]]
+
+Resources:
+  # ============================================
+  # Lambda Web Function
+  #   WebFunction (入れ物) -> WebFunctionRevision (不変のコード+設定) -> WebFunctionEndpoint (HTTPS ドメイン + ルーティング)
+  # ============================================
+  WebFunction:
+    Type: AWS::Lambda::WebFunction
+    Properties:
+      FunctionName: !Sub "WebFunction-${AppName}"
+
+  WebFunctionRevision:
+    Type: AWS::Lambda::WebFunctionRevision
+    Properties:
+      FunctionName: !Ref WebFunction
+      Description: !Sub "Code: ${CodeKey}"
+      BuildConfig:
+        CodeConfig:
+          S3Object:
+            Bucket: !Ref CodeBucket
+            Key: !Ref CodeKey
+            VersionId: !If
+              - HasCodeObjectVersion
+              - !Ref CodeObjectVersion
+              - !Ref AWS::NoValue
+        RuntimeConfig:
+          Runtime: nodejs24.x
+      ServiceConfig:
+        ExecutionRoleArn: !GetAtt WebFunctionRole.Arn
+        TimeoutSeconds: !Ref TimeoutSeconds
+        MaxConcurrencyPerEnvironment: !Ref MaxConcurrencyPerEnvironment
+        # 環境変数の値は空文字不可のため、空の場合は Ref AWS::NoValue で除外する
+        # LWA 用の AWS_LWA_* は不要。アプリは AWS_LAMBDA_HTTP_ENDPOINT で指定された host:port で listen する。
+        # アプリ固有の環境変数を足す場合は、ここに追加する。
+        EnvironmentVariables:
+          TZ: !Ref TimeZone
+          # Node.js ENV: development | test | production
+          NODE_ENV: !Ref NodeEnv
+          # アプリの公開オリジン (絶対 URL の組み立てに使う。Host ヘッダは転送されない)
+          APP_ORIGIN: !If
+            - HasAppOrigin
+            - !Ref AppOrigin
+            - !Ref AWS::NoValue
+          # Session Cookie の暗号化・署名用の鍵 (32 バイト = 64 文字の 16 進数文字列)
+          SESSION_SECRET: !Ref SessionSecret
+          # DSQL 接続先エンドポイント
+          DSQL_CLUSTER_ENDPOINT:
+            Fn::ImportValue: !Sub "${DSQLStackName}-ClusterEndpoint"
+          # DSQL のリージョン (IAM 認証トークンの生成に使う)
+          DSQL_REGION: !Ref AWS::Region
+          # DSQL 接続ユーザー
+          DSQL_CLUSTER_USER: !Ref DSQLClusterUser
+        # VPC 内リソースへ接続する場合は Network Connector (ComputeTypes: WebFunction) を作成し、
+        # バージョン付き ARN を指定する。(VPC 接続した Revision は HomeRegion エンドポイントのみ対応)
+        # EgressNetworkConnectorArn: arn:aws:lambda:ap-northeast-1:xxxxxxxxxxxx:network-connector:my-connector:1
+
+  WebFunctionEndpoint:
+    Type: AWS::Lambda::WebFunctionEndpoint
+    Properties:
+      FunctionName: !Ref WebFunction
+      EndpointName: !Sub "Endpoint-${AppName}"
+      EndpointType: HomeRegion
+      # CloudFront OAC を使うには IamAuth が必須
+      AuthType: IamAuth
+      RevisionWeights:
+        - RevisionId: !GetAtt WebFunctionRevision.RevisionId
+          Weight: 100
+
+  # WebFunction用のIAMロール (DSQL スタックの接続ポリシー dsql:DbConnect を付与)
+  WebFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "WebFunctionRole-${AppName}"
+      Description: Execution role for WebFunction (Lambda Web Function)
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - Fn::ImportValue: !Sub "${DSQLStackName}-ConnectPolicyArn"
+
+  # Web Function のリソースポリシー (CloudFront ディストリビューションからのエンドポイント呼び出しを許可)
+  WebFunctionResourcePolicy:
+    Type: AWS::Lambda::ResourcePolicy
+    Properties:
+      ResourceArn: !GetAtt WebFunction.FunctionArn
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontOACAccess
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: lambda:InvokeWebFunctionEndpoint
+            Resource: !GetAtt WebFunctionEndpoint.EndpointArn
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}"
+
+  # ============================================
+  # S3 Bucket for CloudFront Access Logs
+  # ============================================
+  LogBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete  # Retain | Delete  削除前にバケットを (旧バージョンも含めて) 空にすること。README.md 参照
+    Properties:
+      BucketName: !Sub "bucket-logs-${AppName}-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # CloudFront の標準ログ (旧方式) は、バケットの ACL を使ってログ配信アカウントに書き込み権限を付与する。
+      # そのため ACL を無効化 (BucketOwnerEnforced) せず、BucketOwnerPreferred にする。
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldLogs
+            Status: Enabled
+            ExpirationInDays: 90
+
+  LogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LogBucket
+      PolicyDocument:
+        Id: CloudFrontLoggingPolicy
+        Version: 2012-10-17
+        Statement:
+          - Sid: AllowCloudFrontLogDelivery
+            Effect: Allow
+            Principal:
+              Service: delivery.logs.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${LogBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+
+  # ============================================
+  # CloudFront
+  # ============================================
+  OAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "OAC-${AppName}"
+        Description: OAC for Lambda Web Function endpoint
+        OriginAccessControlOriginType: lambda
+        # Web Function オリジンは always-amz-auth のみ対応 (ビューアの Authorization ヘッダは保持される)
+        SigningBehavior: always-amz-auth
+        SigningProtocol: sigv4
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        ##Comment: sample-distribution
+        HttpVersion: http2
+        Origins:
+          - Id: LambdaOrigin
+            OriginAccessControlId: !GetAtt OAC.Id
+            # Web Function エンドポイントのドメイン名 (*.lambda-web.<region>.on.aws) を直接指定する
+            DomainName: !GetAtt WebFunctionEndpoint.DomainName
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              HTTPSPort: 443
+              OriginSSLProtocols:
+                - TLSv1.2
+        Aliases: !If
+          - HasDistributionCNAME
+          - - !Ref DistributionCNAME
+          - !Ref AWS::NoValue
+        ViewerCertificate: !If
+          - HasAcmCertificate
+          - AcmCertificateArn: !Ref AcmCertificateArn
+            MinimumProtocolVersion: TLSv1.2_2021
+            SslSupportMethod: sni-only
+          - CloudFrontDefaultCertificate: true
+        # ハッシュ付きの静的ファイル。Next.js は Cache-Control: public, max-age=31536000, immutable を付ける。
+        # CachingOptimized は、オリジンの Cache-Control を尊重する。
+        CacheBehaviors:
+          - PathPattern: /_next/static/*
+            TargetOriginId: LambdaOrigin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+            CachedMethods:
+              - GET
+              - HEAD
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # CachingOptimized
+            # AllViewerExceptHostHeader (Host ヘッダを転送すると Web Function エンドポイントが 404 を返す)
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # AllViewerExceptHostHeader (Recommended for Lambda Function URLs)
+            Compress: true
+        # SSR / API ルート / Server Actions など。Cookie ベースのセッションを使うため、キャッシュしない。
+        # アプリがブラウザから Authorization ヘッダを受け取る場合 (API トークンなど) は、CachingDisabled ではなく、
+        # Authorization ヘッダをキャッシュポリシーに含めたカスタムポリシーが必要 (GET / HEAD ではヘッダが除去されるため)。
+        DefaultCacheBehavior:
+          TargetOriginId: LambdaOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - POST
+            - PUT
+            - PATCH
+            - DELETE
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad  # CachingDisabled (ストリーミングレスポンス用) (Recommended for Lambda Function URLs)
+          # AllViewerExceptHostHeader (Host ヘッダを転送すると Web Function エンドポイントが 404 を返す)
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # AllViewerExceptHostHeader (Recommended for Lambda Function URLs)
+          ###ResponseHeadersPolicyId: eaab4381-ed33-4a86-88ca-d9558dc6cd63 # CORS-with-preflight-and-SecurityHeadersPolicy # 必要ならアプリ側でセキュリティヘッダを付ける
+          Compress: true
+          # Lambda@Edge は不要 (OAC + Web Function では origin-request/response トリガー非対応)
+        PriceClass: PriceClass_200
+        Logging:
+          Bucket: !GetAtt LogBucket.RegionalDomainName
+          Prefix: 'cloudfront-access-logs'
+        #ConnectionMode: direct
+        #TenantConfig:
+      Tags:
+        - Key: Name
+          Value: !Sub "Distribution-${AppName}"
+
+Outputs:
+  WebFunctionOutput:
+    Description: "Web Function ARN"
+    Value: !GetAtt WebFunction.FunctionArn
+  WebFunctionRevisionIdOutput:
+    Description: "Web Function Revision ID"
+    Value: !GetAtt WebFunctionRevision.RevisionId
+  WebFunctionRoleOutput:
+    Description: "WebFunction Execution Role ARN (map this role to the DB user with AWS IAM GRANT)"
+    Value: !GetAtt WebFunctionRole.Arn
+  WebFunctionEndpointOutput:
+    Description: "Web Function endpoint URL (IamAuth: direct access returns 403)"
+    Value: !Sub "https://${WebFunctionEndpoint.DomainName}"
+  CloudFrontDistributionOutput:
+    Description: "CloudFront Distribution Domain Name (target of the DNS ALIAS / CNAME record)"
+    Value: !GetAtt CloudFrontDistribution.DomainName
+  CloudFrontDistributionIdOutput:
+    Description: "CloudFront Distribution ID"
+    Value: !Ref CloudFrontDistribution
+  SiteUrl:
+    Description: "URL of the application"
+    Value: !If
+      - HasDistributionCNAME
+      - !Sub "https://${DistributionCNAME}"
+      - !Sub "https://${CloudFrontDistribution.DomainName}"

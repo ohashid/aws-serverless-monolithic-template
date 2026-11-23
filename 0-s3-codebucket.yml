@@ -1,0 +1,107 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: >
+  S3 bucket for Lambda Web Function deployment packages (.zip).
+  Versioning enabled + bucket policy that allows Lambda to read the objects.
+  Use the BucketName output as the CodeBucket parameter of 2-lambda-webfuction.yml.
+
+# ---------------------------------------------------------------------------
+# Web Function のコード置き場の要件
+#   - バージョニング有効 (Revision は S3 オブジェクトのバージョンでコードを固定する)
+#   - lambda.amazonaws.com に s3:GetObject / s3:GetObjectVersion を許可するバケットポリシー
+#   - SSE-KMS を使う場合は、lambda.amazonaws.com に kms:Decrypt を許可したカスタマー管理キーが必要
+#     (aws/s3 のマネージドキーは不可)。このテンプレートは SSE-S3 (AES256) を使用する。
+#   - バケットは Web Function と同じリージョンに作成すること。
+#
+# 注意: Revision が参照しているオブジェクトバージョンを削除すると、その Revision は使えなくなる。
+#       そのため非現行バージョンの有効期限 (ライフサイクル) は設定していない。
+#
+# 使い方 (詳細は README.md):
+#   aws s3api put-object --bucket <BucketName> --key app/app1.zip --body app1.zip   # 出力に VersionId が含まれる
+#   VersionId は 2-lambda-webfuction.yml の CodeObjectVersion パラメータに指定する。
+# ---------------------------------------------------------------------------
+
+Parameters:
+  CodeBucketName:
+    Type: String
+    Description: >
+      Name of the code bucket. If "", the name is "bucket-code-<AWS Account ID>".
+    Default: ""
+
+  FunctionNamePattern:
+    Type: String
+    Description: >
+      Web Function name allowed to read the bucket (wildcards allowed).
+      "*" allows every Web Function in this account and Region.
+      Set e.g. "WebFunction-app1" to allow only that function.
+    Default: "*"
+
+Conditions:
+  HasCodeBucketName: !Not [!Equals [!Ref CodeBucketName, ""]]
+
+Resources:
+  CodeBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete  # Retain | Delete  削除前にバケットを (旧バージョンも含めて) 空にすること。README.md 参照
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !If
+        - HasCodeBucketName
+        - !Ref CodeBucketName
+        - !Sub "bucket-code-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUpload
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
+  CodeBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref CodeBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowLambdaWebFunctionCodeAccess
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+            Resource: !Sub "${CodeBucket.Arn}/*"
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:web-function/${FunctionNamePattern}/revision/*"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt CodeBucket.Arn
+              - !Sub "${CodeBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+Outputs:
+  BucketName:
+    Description: "Code bucket name (use as CodeBucket parameter of 2-lambda-webfuction.yml)"
+    Value: !Ref CodeBucket
+  BucketArn:
+    Description: "Code bucket ARN"
+    Value: !GetAtt CodeBucket.Arn
