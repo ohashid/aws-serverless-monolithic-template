@@ -185,6 +185,8 @@ Export が参照されている間は、1 のスタックを削除・変更で�
 | `CodeKey` / `CodeObjectVersion` | `app/app1.zip` / (空) | ZIP の S3 キーとバージョン ID。 |
 | `MaxConcurrencyPerEnvironment` | `64` | 1 実行環境で並行して処理するリクエスト数 (1〜128)。DB の接続数を絞りたいときは下げる。 |
 | `TimeoutSeconds` | `300` | リクエストあたりの最大時間 (3〜900 秒)。 |
+| `EndpointMaxEnvironments` | `10` | エンドポイントの実行環境数の上限 (2〜10000。`0` = 上限なし、`1` は不可)。同時に処理できるリクエスト数の上限は `EndpointMaxEnvironments × MaxConcurrencyPerEnvironment`。DB の接続数とコストの上限にもなる。 |
+| `EndpointRateLimit` | `-1` | エンドポイントの 1 秒あたりのリクエスト数の上限。100〜1000 (100 刻み)、2000〜10000 (1000 刻み)。`-1` = 上限なし、`0` = 新しいリクエストをすべて拒否 (緊急停止用)。対応する値はリージョンによって異なる場合がある。 |
 | `NodeEnv` / `TimeZone` | `production` / `Asia/Tokyo` | `NODE_ENV` と `TZ` 環境変数。 |
 | `AcmCertificateArn` | (サンプル) | CloudFront 用の ACM 証明書 (`us-east-1`)。空にすると `*.cloudfront.net` を使う。**サンプルなので上書きする。** |
 | `DistributionCNAME` | `app1.example.com` | 独自ドメイン。空にすると Alias なし。 |

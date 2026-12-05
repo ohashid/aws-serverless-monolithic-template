@@ -56,6 +56,29 @@ Parameters:
     MaxValue: 900
     Default: 300
 
+  EndpointMaxEnvironments:
+    Type: Number
+    Description: >
+      Max number of concurrent execution environments of the endpoint (ScalingConfig.MaxEnvironments).
+      Range: 2-10000. 0 = no limit (only the account vCPU quota applies). 1 is not allowed.
+      Max concurrent requests = EndpointMaxEnvironments x MaxConcurrencyPerEnvironment.
+    # 範囲: 2〜10000 (1 は不可)。0 = 上限なし (アカウントの vCPU クォータのみで制限される)
+    # 同時に処理できるリクエスト数の上限 = EndpointMaxEnvironments x MaxConcurrencyPerEnvironment
+    MinValue: 0
+    MaxValue: 10000
+    Default: 10
+
+  EndpointRateLimit:
+    Type: Number
+    Description: >
+      Max requests per second of the endpoint (ThrottleConfig.RateLimit).
+      -1 = no limit (only the account rate quota applies). 0 = reject all new requests (emergency stop).
+      100-1000 in steps of 100, 2000-10000 in steps of 1000. Supported values can vary by Region.
+    # 範囲: 100〜1000 (100 刻み)、2000〜10000 (1000 刻み)。対応する値はリージョンによって異なる場合がある
+    # -1 = 上限なし (アカウントのレートクォータのみで制限される)、0 = 新しいリクエストをすべて拒否 (緊急停止用)
+    AllowedValues: [-1, 0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000]
+    Default: -1
+
   NodeEnv:
     Type: String
     Description: Node.js ENV - development | test | production
@@ -110,7 +133,16 @@ Parameters:
     MinLength: 1
     Default: "app_user"
 
+Rules:
+  # EndpointMaxEnvironments は 0 (上限なし) か 2〜10000。1 はサービス側で受け付けられない
+  ValidEndpointMaxEnvironments:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref EndpointMaxEnvironments, "1"]]
+        AssertDescription: EndpointMaxEnvironments must be 0 (no limit) or 2-10000.
+
 Conditions:
+  HasEndpointMaxEnvironments: !Not [!Equals [!Ref EndpointMaxEnvironments, 0]]
+  HasEndpointRateLimit: !Not [!Equals [!Ref EndpointRateLimit, -1]]
   HasCodeObjectVersion: !Not [!Equals [!Ref CodeObjectVersion, ""]]
   HasAcmCertificate: !Not [!Equals [!Ref AcmCertificateArn, ""]]
   HasDistributionCNAME: !Not [!Equals [!Ref DistributionCNAME, ""]]
@@ -182,6 +214,17 @@ Resources:
       RevisionWeights:
         - RevisionId: !GetAtt WebFunctionRevision.RevisionId
           Weight: 100
+      # 実行環境数の上限 (パラメータ EndpointMaxEnvironments。範囲 2〜10000、0 = 上限なし)
+      # 更新時に ScalingConfig / ThrottleConfig を省略すると前回の値が残るため、上限なしは空オブジェクト {} で明示的に解除する
+      ScalingConfig: !If
+        - HasEndpointMaxEnvironments
+        - MaxEnvironments: !Ref EndpointMaxEnvironments
+        - {}
+      # 1 秒あたりのリクエスト数の上限 (パラメータ EndpointRateLimit。100〜1000 は 100 刻み、2000〜10000 は 1000 刻み、-1 = 上限なし、0 = 全拒否)
+      ThrottleConfig: !If
+        - HasEndpointRateLimit
+        - RateLimit: !Ref EndpointRateLimit
+        - {}
 
   # WebFunction用のIAMロール (DSQL スタックの接続ポリシー dsql:DbConnect を付与)
   WebFunctionRole:
