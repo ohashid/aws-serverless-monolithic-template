@@ -66,7 +66,32 @@ aws cloudformation deploy \
   --template-file 1-dsql.yml \
   --stack-name app1-dsql \
   --capabilities CAPABILITY_NAMED_IAM
+# 管理用ロールのセッション時間などを変える場合は、末尾に次を追加する
+#  --parameter-overrides DSQLConnectAdminRoleMaxSessionDuration=7200
 ```
+
+| パラメータ | 既定値 | 説明 |
+|---|---|---|
+| `DSQLConnectAdminRoleMaxSessionDuration` | `3600` | `DSQLConnectAdminRole` (admin で接続) の最大セッション時間 (秒)。範囲は 3600〜43200 (1〜12 時間)。 |
+| `DSQLConnectRoleMaxSessionDuration` | `3600` | `DSQLConnectRole` (一般ユーザーで接続。動作確認用) の最大セッション時間 (秒)。範囲は 3600〜43200。 |
+| `DSQLSwitchRoleAccount` | (空) | 上の 2 つのロールを AssumeRole できるアカウント ID。空ならこのアカウント。**アカウント内で `sts:AssumeRole` を許可された全員が使える**ので、本番では信頼先を絞る。 |
+
+- IAM Identity Center (SSO) でログインした人や、別のロールから AssumeRole する場合 (ロールの連鎖) は、セッション時間の設定に関わらず **最大 1 時間** になる。最大値が効くのは、IAM ユーザーの認証情報から直接 AssumeRole する場合だけ。
+- 1 時間を超えて使う場合は、AssumeRole のときに `--duration-seconds` で指定する (パラメータの値以下)。
+  ```bash
+  aws sts assume-role --role-arn <DSQLConnectAdminRoleOutput> \
+    --role-session-name "$(whoami)-dsql-admin" --duration-seconds 7200
+  ```
+- DB 接続用の認証トークン (`generate-db-connect-admin-auth-token`) は、ロールのセッションとは別に有効期限を持つ。接続し直すときは、トークンを作り直す。
+
+> **注意 (検証用の設定)**: 2 つのロールの信頼ポリシーは、`Principal` をアカウント全体 (`DSQLSwitchRoleAccount`、空ならこのアカウント) にしている。
+> そのため、アカウント内で `sts:AssumeRole` を許可された人 (`AdministratorAccess` などを持つ人を含む) は、誰でも `DSQLConnectAdminRole` を使って **admin で DB に接続できる**。
+> このテンプレートは検証用として、この設定のまま使う。次の点に注意して扱う。
+>
+> - 本番データや個人情報を、このクラスタに入れない。
+> - 利用者が限られた検証用アカウントで使う。多くの人がアクセスできるアカウントには作らない。
+> - `DSQLSwitchRoleAccount` に別のアカウント ID を指定すると、そのアカウントの人も使えるようになる。指定する場合は、相手のアカウントを確認する。
+> - 本番で使う場合は、信頼ポリシーで使える人を絞る (`aws:PrincipalArn` の条件で特定のロールやユーザーに限る、MFA を必須にするなど)。
 
 作成後、Output を確認する。
 
