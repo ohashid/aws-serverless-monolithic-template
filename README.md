@@ -88,7 +88,10 @@ aws s3api put-object --region ap-northeast-1 \
 
 ### 1-4. アプリ (2)
 
+**初回 (スタックの作成) だけ**、`SessionSecret` に新しい鍵を生成して渡す。2 回目以降の手順は 1-7 を参照。
+
 ```bash
+# 初回のみ。2 回目以降は、このコマンドをそのまま再実行しない (1-7 参照)
 aws cloudformation deploy \
   --region ap-northeast-1 \
   --template-file 2-lambda-webfuction.yml \
@@ -107,7 +110,8 @@ aws cloudformation deploy \
 ```
 
 - 独自ドメインを使わない場合は、`AcmCertificateArn=`、`DistributionCNAME=`、`AppOrigin=` を空にする。
-- `SessionSecret` は、スタックの更新時に毎回同じ値を渡す必要がある。値を変えると、既存のセッションがすべて無効になる。
+- `SessionSecret=$(openssl rand -hex 32)` は、実行するたびに **別の鍵** を生成する。更新時に再実行すると鍵が変わり、ログイン中の全ユーザーのセッションが無効になる。
+- 鍵を控えておく必要はない。2 回目以降は `SessionSecret` を指定しなければ、スタックに保存されている前回の値がそのまま使われる (1-7)。
 - ZIP を置く前にこのスタックを作ると、Revision の作成が失敗する。
 
 ### 1-5. DB ユーザーの作成 (初回のみ)
@@ -138,10 +142,26 @@ AWS IAM GRANT app_user TO 'arn:aws:iam::<AccountId>:role/WebFunctionRole-app1'; 
 
 独自ドメインを使う場合は、`DistributionCNAME` の名前に、Output `CloudFrontDistributionOutput` (`xxxx.cloudfront.net`) を指す Route 53 の ALIAS (A / AAAA) レコードか CNAME を作成する。このテンプレートでは、DNS レコードは作成しない。
 
-### 1-7. 更新 (新しいコードのデプロイ)
+### 1-7. 更新 (2 回目以降のデプロイ)
 
 1. 新しい ZIP を、`put-object` で S3 に上げる。新しい `VersionId` が得られる。
-2. 2 のスタックを、`CodeObjectVersion=<新しい VersionId>` で更新する。
+2. 2 のスタックを、**変えるパラメータだけ** を指定して更新する。
+
+```bash
+# 2 回目以降。SessionSecret は指定しない (前回の値が使われる)
+aws cloudformation deploy \
+  --region ap-northeast-1 \
+  --template-file 2-lambda-webfuction.yml \
+  --stack-name app1-app \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides \
+    CodeObjectVersion=<新しい VersionId>
+```
+
+- `aws cloudformation deploy` は、既存のスタックを更新するとき、`--parameter-overrides` に書かなかったパラメータに **前回の値** を使う (テンプレートの既定値には戻らない)。そのため、`SessionSecret` を含め、変えないパラメータは書かなくてよい。
+- `SessionSecret=...` を書くと、その値で上書きされる。初回のコマンド (1-4) をコピーして使う場合は、必ず `SessionSecret` の行を消す。
+- コンソールから更新する場合は、`SessionSecret` で「既存の値を使用」を選ぶ。
+- 鍵を意図的に変える (ローテーションする) ときだけ、`SessionSecret=$(openssl rand -hex 32)` を付けて更新する。全ユーザーが再ログインになるので、利用者に周知してから行う。
 
 Revision は不変なので、`CodeObjectVersion` を変えないと新しいコードは反映されない。Revision が置き換わると、エンドポイントは新しい Revision に切り替わる。
 
