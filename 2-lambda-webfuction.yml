@@ -236,8 +236,8 @@ Resources:
       OwnershipControls:
         Rules:
           - ObjectOwnership: BucketOwnerPreferred
-      VersioningConfiguration:
-        Status: Enabled
+      # ログは追記のみで上書きされないため、バージョニングは無効 (未設定) にする。
+      # 有効にすると、ライフサイクルの Expiration が削除マーカーを付けるだけになり、旧バージョンが残り続ける。
       BucketEncryption:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
