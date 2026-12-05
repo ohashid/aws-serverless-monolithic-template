@@ -20,6 +20,13 @@ Parameters:
     Description: AWS AccountID to switch DSQL Connect Role. If "", set to same AWS AccountId.
     Default: ""
 
+  # DSQL クラスタの削除保護。true の間は、クラスタ (とスタック) を削除できない。検証用の既定は false
+  DSQLDeletionProtection:
+    Type: String
+    Description: Deletion protection of the DSQL cluster. "true" blocks deleting the cluster (and the stack).
+    AllowedValues: ["true", "false"]
+    Default: "false"
+
   # IAM ロールの最大セッション時間 (秒)。範囲: 3600 (1 時間) 〜 43200 (12 時間)。IAM の仕様
   # 注意: 別のロールから AssumeRole する場合 (ロールの連鎖。IAM Identity Center の利用者も該当) は、この値に関わらず最大 1 時間になる
   DSQLConnectAdminRoleMaxSessionDuration:
@@ -42,13 +49,15 @@ Parameters:
 
 Conditions:
   HasDSQLSwitchRoleAccount: !Not [!Equals [!Ref DSQLSwitchRoleAccount, ""]]
+  IsDSQLDeletionProtection: !Equals [!Ref DSQLDeletionProtection, "true"]
 
 Resources:
   # Aurora DSQL クラスタ
   DSQLCluster:
     Type: AWS::DSQL::Cluster
     Properties:
-      DeletionProtectionEnabled: false   # 本番環境では true 推奨 (true の間はスタックを削除できない)
+      # パラメータ DSQLDeletionProtection。本番環境では true 推奨 (true の間はスタックを削除できない)
+      DeletionProtectionEnabled: !If [IsDSQLDeletionProtection, true, false]
       Tags:
         - Key: Name
           Value: !Sub ${AWS::StackName}

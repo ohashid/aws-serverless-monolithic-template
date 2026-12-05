@@ -18,7 +18,8 @@
                  └─ アクセスログ → ログ用 S3 バケット (90 日で削除)
 ```
 
-- Web Function のエンドポイントは `IamAuth` で、CloudFront (OAC) 経由のアクセスだけを許可する。エンドポイントへの直接アクセスは 403 になる。
+- Web Function のエンドポイントは `IamAuth` で、SigV4 署名のないリクエストは 403 になる。CloudFront (OAC) が署名して転送するので、利用者は CloudFront 経由でアクセスする。
+  - ただし、エンドポイントのドメインはインターネットから到達でき、**ポリシーで許可された IAM ユーザーやロールの署名付きリクエストは、CloudFront を経由せずに受け付ける**。強い権限 (`lambda:*` など) を持つ人は直接呼び出せ、CloudFront の WAF も通らない点に注意する。
 - CloudFront のビヘイビアは 2 つ。
   - `/_next/static/*`: CachingOptimized。ハッシュ付きの静的ファイルをキャッシュする。
   - それ以外: CachingDisabled。SSR、API ルート、Server Actions を、キャッシュせずにアプリへ渡す。
@@ -75,6 +76,7 @@ aws cloudformation deploy \
 | `DSQLConnectAdminRoleMaxSessionDuration` | `3600` | `DSQLConnectAdminRole` (admin で接続) の最大セッション時間 (秒)。範囲は 3600〜43200 (1〜12 時間)。 |
 | `DSQLConnectRoleMaxSessionDuration` | `3600` | `DSQLConnectRole` (一般ユーザーで接続。動作確認用) の最大セッション時間 (秒)。範囲は 3600〜43200。 |
 | `DSQLSwitchRoleAccount` | (空) | 上の 2 つのロールを AssumeRole できるアカウント ID。空ならこのアカウント。**アカウント内で `sts:AssumeRole` を許可された全員が使える**ので、本番では信頼先を絞る。 |
+| `DSQLDeletionProtection` | `false` | クラスタの削除保護。`true` の間は、クラスタとスタックを削除できない (データの誤削除を防ぐ)。本番では `true` を推奨。 |
 
 - IAM Identity Center (SSO) でログインした人や、別のロールから AssumeRole する場合 (ロールの連鎖) は、セッション時間の設定に関わらず **最大 1 時間** になる。最大値が効くのは、IAM ユーザーの認証情報から直接 AssumeRole する場合だけ。
 - 1 時間を超えて使う場合は、AssumeRole のときに `--duration-seconds` で指定する (パラメータの値以下)。
@@ -143,10 +145,12 @@ aws cloudformation deploy \
     AppOrigin=https://app1.example.com
 ```
 
-- 独自ドメインを使わない場合は、`AcmCertificateArn=`、`DistributionCNAME=`、`AppOrigin=` を空にする。
+- 独自ドメインを使わない場合は、2 段階で作成する (1-8)。
 - `SessionSecret=$(openssl rand -hex 32)` は、実行するたびに **別の鍵** を生成する。更新時に再実行すると鍵が変わり、ログイン中の全ユーザーのセッションが無効になる。
 - 鍵を控えておく必要はない。2 回目以降は `SessionSecret` を指定しなければ、スタックに保存されている前回の値がそのまま使われる (1-7)。
 - ZIP を置く前にこのスタックを作ると、Revision の作成が失敗する。
+- Web Function のログは、このスタックが作るロググループ `/aws/lambda/web/WebFunction-<AppName>` と、その `.local` に出力される。保持期間はパラメータ `LogRetentionInDays` (既定 `30` 日) で変えられる。スタックを削除すると、ログも削除される。
+  - **このテンプレートの変更前に作ったスタック** を更新する場合、Lambda が自動で作った同じ名前のロググループがあるため、作成が `already exists` で失敗する。先に `aws logs delete-log-group --log-group-name /aws/lambda/web/WebFunction-<AppName>` (と `.local` を付けた名前) で削除してから更新する (それまでのログは消える)。
 
 ### 1-5. DB ユーザーの作成 (初回のみ)
 
@@ -199,6 +203,30 @@ aws cloudformation deploy \
 
 Revision は不変なので、`CodeObjectVersion` を変えないと新しいコードは反映されない。Revision が置き換わると、エンドポイントは新しい Revision に切り替わる。
 
+### 1-8. 独自ドメインを使わない場合
+
+CloudFront のドメイン (`xxxx.cloudfront.net`) はスタックの作成後に決まる。一方、`AppOrigin` (環境変数 `APP_ORIGIN`) は Web Function の設定なので、同じスタックの中で CloudFront のドメインを渡せない。そのため、2 段階で作成する。
+
+1. 1-4 を、`AcmCertificateArn=`、`DistributionCNAME=`、`AppOrigin=` を空にして実行する。
+2. Output `SiteUrl` (`https://xxxx.cloudfront.net`) を確認する。
+   ```bash
+   aws cloudformation describe-stacks --stack-name app1-app \
+     --query "Stacks[0].Outputs[?OutputKey=='SiteUrl'].OutputValue" --output text
+   ```
+3. `AppOrigin` に、その URL を指定して更新する (`SessionSecret` は指定しない。1-7 と同じ)。
+   ```bash
+   aws cloudformation deploy \
+     --region ap-northeast-1 \
+     --template-file 2-lambda-webfuction.yml \
+     --stack-name app1-app \
+     --capabilities CAPABILITY_NAMED_IAM \
+     --parameter-overrides \
+       AppOrigin=https://xxxx.cloudfront.net
+   ```
+4. Next.js の `serverActions.allowedOrigins` (4-2) にも、`xxxx.cloudfront.net` を指定する。
+
+`APP_ORIGIN` が未設定の間は、絶対 URL を作る処理 (リダイレクトなど) が正しく動かない。手順 3 が終わるまで、利用者に公開しない。
+
 ---
 
 ## 2. スタック間の受け渡し
@@ -219,6 +247,7 @@ Export が参照されている間は、1 のスタックを削除・変更で�
 | `CodeKey` / `CodeObjectVersion` | `app/app1.zip` / (空) | ZIP の S3 キーとバージョン ID。 |
 | `MaxConcurrencyPerEnvironment` | `64` | 1 実行環境で並行して処理するリクエスト数 (1〜128)。DB の接続数を絞りたいときは下げる。 |
 | `TimeoutSeconds` | `300` | リクエストあたりの最大時間 (3〜900 秒)。 |
+| `LogRetentionInDays` | `30` | Web Function のロググループの保持期間 (日)。1、3、5、7、14、30、60、90 … 3653 (CloudWatch Logs が受け付ける値)。 |
 | `EndpointMaxEnvironments` | `10` | エンドポイントの実行環境数の上限 (2〜10000。`0` = 上限なし、`1` は不可)。同時に処理できるリクエスト数の上限は `EndpointMaxEnvironments × MaxConcurrencyPerEnvironment`。DB の接続数とコストの上限にもなる。 |
 | `EndpointRateLimit` | `-1` | エンドポイントの 1 秒あたりのリクエスト数の上限。100〜1000 (100 刻み)、2000〜10000 (1000 刻み)。`-1` = 上限なし、`0` = 新しいリクエストをすべて拒否 (緊急停止用)。対応する値はリージョンによって異なる場合がある。 |
 | `NodeEnv` / `TimeZone` | `production` / `Asia/Tokyo` | `NODE_ENV` と `TZ` 環境変数。 |
@@ -318,7 +347,8 @@ CloudFront は、ビューアの `Host` ヘッダをオリジンに転送しな�
 
 > **注意**: 以下は元に戻せない。バケット名を必ず確認してから実行する。
 > Aurora DSQL のクラスタは、スタックを削除すると、データごと削除される。必要なデータは、先に退避する。
-> `1-dsql.yml` は、`DeletionProtectionEnabled: false` (削除できる設定)。本番環境では `true` を推奨する。
+> `1-dsql.yml` のパラメータ `DSQLDeletionProtection` は、既定で `false` (削除できる設定)。本番環境では `true` を推奨する。
+> 削除保護 (`DSQLDeletionProtection=true` や `CognitoDeletionProtection=ACTIVE`) を有効にしている場合は、先にそのパラメータを無効にしてスタックを更新してから削除する。
 
 `jq` が必要。
 
