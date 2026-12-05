@@ -15,7 +15,7 @@
 ```
 ブラウザ → CloudFront (HTTPS, 独自ドメイン) → OAC (SigV4 署名) → Web Function エンドポイント (IamAuth)
                  │                                                      └─ アプリ (Next.js) → Aurora DSQL (IAM 認証)
-                 └─ アクセスログ → ログ用 S3 バケット (90 日で削除)
+                 └─ アクセスログ → ログ用 S3 バケット (既定 1500 日で削除)
 ```
 
 - Web Function のエンドポイントは `IamAuth` で、SigV4 署名のないリクエストは 403 になる。CloudFront (OAC) が署名して転送するので、利用者は CloudFront 経由でアクセスする。
@@ -248,6 +248,7 @@ Export が参照されている間は、1 のスタックを削除・変更で�
 | `MaxConcurrencyPerEnvironment` | `64` | 1 実行環境で並行して処理するリクエスト数 (1〜128)。DB の接続数を絞りたいときは下げる。 |
 | `TimeoutSeconds` | `300` | リクエストあたりの最大時間 (3〜900 秒)。 |
 | `LogRetentionInDays` | `30` | Web Function のロググループの保持期間 (日)。1、3、5、7、14、30、60、90 … 3653 (CloudWatch Logs が受け付ける値)。 |
+| `LogBucketExpirationInDays` | `1500` | ログバケット (CloudFront のアクセスログ) のログを、作成から何日後に削除するか (S3 ライフサイクル)。1 以上の整数。 |
 | `EndpointMaxEnvironments` | `10` | エンドポイントの実行環境数の上限 (2〜10000。`0` = 上限なし、`1` は不可)。同時に処理できるリクエスト数の上限は `EndpointMaxEnvironments × MaxConcurrencyPerEnvironment`。DB の接続数とコストの上限にもなる。 |
 | `EndpointRateLimit` | `-1` | エンドポイントの 1 秒あたりのリクエスト数の上限。100〜1000 (100 刻み)、2000〜10000 (1000 刻み)。`-1` = 上限なし、`0` = 新しいリクエストをすべて拒否 (緊急停止用)。対応する値はリージョンによって異なる場合がある。 |
 | `NodeEnv` / `TimeZone` | `production` / `Asia/Tokyo` | `NODE_ENV` と `TZ` 環境変数。 |
