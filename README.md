@@ -47,7 +47,16 @@ aws cloudformation deploy \
   --stack-name app1-codebucket
 ```
 
-バケット名は、既定で `bucket-code-<AccountId>`。Output `BucketName` を控える。
+バケット名は、既定で `bucket-code-<AccountId>-<Region>`。Output `BucketName` を控える。
+
+**コードバケットは、アカウントとリージョンごとに 1 つあればよい。** 複数のプロジェクト (モノリス版、マルチレイヤー版など) で共用できる。
+既定名 (`bucket-code-<AccountId>-<Region>`) のバケットがすでにあると、このスタックの作成は `already exists` で失敗する。これは作成済みという意味なので、次のようにする。
+
+1. 失敗したスタック (`ROLLBACK_COMPLETE`) を削除する (`aws cloudformation delete-stack --stack-name <スタック名>`)。既存のバケットは消えない。
+2. 既存のバケット名を、以降の手順の `CodeBucket` に指定して進む。
+3. 既存のバケットのポリシーで、このプロジェクトの Web Function 名が許可されているか確認する (`0-s3-codebucket.yml` のパラメータ `FunctionNamePattern`。既定は `*` = すべて許可)。
+
+共用している間は、コードバケットのスタックを削除しない (他のプロジェクトの Revision が、バケット内のコードを参照している)。
 
 ### 1-2. DSQL (1)
 
@@ -180,8 +189,8 @@ Export が参照されている間は、1 のスタックを削除・変更で�
 
 | パラメータ | 既定値 | 説明 |
 |---|---|---|
-| `AppName` | `app1` | 関数、IAM ロール、ログバケット、OAC などの名前に使う。小文字・数字・ハイフンで 3〜32 文字。 |
-| `CodeBucket` | `bucket-code-xxxxxxxxxxxx` | 0 の Output `BucketName`。**必ず上書きする。** |
+| `AppName` | `app1` | 関数、IAM ロール、ログバケット、OAC などの名前に使う。小文字・数字・ハイフンで 3〜20 文字 (バケット名にアカウント ID とリージョン名も含めるため)。 |
+| `CodeBucket` | `bucket-code-xxxxxxxxxxxx-ap-northeast-1` | 0 の Output `BucketName`。**必ず上書きする。** |
 | `CodeKey` / `CodeObjectVersion` | `app/app1.zip` / (空) | ZIP の S3 キーとバージョン ID。 |
 | `MaxConcurrencyPerEnvironment` | `64` | 1 実行環境で並行して処理するリクエスト数 (1〜128)。DB の接続数を絞りたいときは下げる。 |
 | `TimeoutSeconds` | `300` | リクエストあたりの最大時間 (3〜900 秒)。 |
@@ -279,8 +288,8 @@ CloudFront は、ビューアの `Host` ヘッダをオリジンに転送しな�
 
 | スタック | バケット (既定名) |
 |---|---|
-| `2-lambda-webfuction.yml` | `bucket-logs-<AppName>-<AccountId>` |
-| `0-s3-codebucket.yml` | `bucket-code-<AccountId>` |
+| `2-lambda-webfuction.yml` | `bucket-<AppName>-logs-<AccountId>-<Region>` |
+| `0-s3-codebucket.yml` | `bucket-code-<AccountId>-<Region>` (他のプロジェクトと共用している場合は削除しない) |
 
 > **注意**: 以下は元に戻せない。バケット名を必ず確認してから実行する。
 > Aurora DSQL のクラスタは、スタックを削除すると、データごと削除される。必要なデータは、先に退避する。
@@ -308,7 +317,7 @@ ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 APP_NAME=app1
 
 # 1. アプリ (2) を削除する
-empty_bucket "bucket-logs-${APP_NAME}-${ACCOUNT_ID}"
+empty_bucket "bucket-${APP_NAME}-logs-${ACCOUNT_ID}-${AWS_DEFAULT_REGION}"
 aws cloudformation delete-stack --stack-name app1-app
 aws cloudformation wait stack-delete-complete --stack-name app1-app
 
@@ -317,7 +326,7 @@ aws cloudformation delete-stack --stack-name app1-dsql
 aws cloudformation wait stack-delete-complete --stack-name app1-dsql
 
 # 3. コードバケット (0) を削除する (最後)
-empty_bucket "bucket-code-${ACCOUNT_ID}"
+empty_bucket "bucket-code-${ACCOUNT_ID}-${AWS_DEFAULT_REGION}"
 aws cloudformation delete-stack --stack-name app1-codebucket
 aws cloudformation wait stack-delete-complete --stack-name app1-codebucket
 ```

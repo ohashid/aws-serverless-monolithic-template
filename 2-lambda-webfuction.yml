@@ -21,16 +21,17 @@ Parameters:
   AppName:
     Type: String
     Description: Name used for the Lambda Web Function, IAM role, log bucket, CloudFront and OAC. Lowercase letters, numbers and hyphens only.
-    AllowedPattern: ^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$
-    ConstraintDescription: 3-32 characters. Lowercase letters, numbers and hyphens only (S3 bucket name rules).
+    # バケット名 (最大 63 文字) にアカウント ID とリージョン名を含めるため、3〜20 文字に制限する
+    AllowedPattern: ^[a-z0-9][a-z0-9-]{1,18}[a-z0-9]$
+    ConstraintDescription: 3-20 characters. Lowercase letters, numbers and hyphens only (S3 bucket name rules).
     Default: "app1"
 
   CodeBucket:
     Type: String
     Description: >
-      S3 bucket that holds the deployment package (.zip). Output BucketName of 0-s3-codebucket.yml ("bucket-code-<AWS Account ID>" by default).
+      S3 bucket that holds the deployment package (.zip). Output BucketName of 0-s3-codebucket.yml ("bucket-code-<AWS Account ID>-<Region>" by default).
       Versioning must be enabled and the bucket policy must allow lambda.amazonaws.com to s3:GetObject / s3:GetObjectVersion.
-    Default: "bucket-code-xxxxxxxxxxxx"
+    Default: "bucket-code-xxxxxxxxxxxx-ap-northeast-1"
 
   CodeKey:
     Type: String
@@ -268,7 +269,7 @@ Resources:
     Type: AWS::S3::Bucket
     DeletionPolicy: Delete  # Retain | Delete  削除前にバケットを (旧バージョンも含めて) 空にすること。README.md 参照
     Properties:
-      BucketName: !Sub "bucket-logs-${AppName}-${AWS::AccountId}"
+      BucketName: !Sub "bucket-${AppName}-logs-${AWS::AccountId}-${AWS::Region}"
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true

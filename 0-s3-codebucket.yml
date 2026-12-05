@@ -24,7 +24,7 @@ Parameters:
   CodeBucketName:
     Type: String
     Description: >
-      Name of the code bucket. If "", the name is "bucket-code-<AWS Account ID>".
+      Name of the code bucket. If "", the name is "bucket-code-<AWS Account ID>-<Region>".
     Default: ""
 
   FunctionNamePattern:
@@ -47,7 +47,7 @@ Resources:
       BucketName: !If
         - HasCodeBucketName
         - !Ref CodeBucketName
-        - !Sub "bucket-code-${AWS::AccountId}"
+        - !Sub "bucket-code-${AWS::AccountId}-${AWS::Region}"
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
