@@ -301,7 +301,7 @@ Resources:
   # ============================================
   LogBucket:
     Type: AWS::S3::Bucket
-    DeletionPolicy: Delete  # Retain | Delete  削除前にバケットを (旧バージョンも含めて) 空にすること。README.md 参照
+    DeletionPolicy: Delete  # Retain | Delete  削除前にバケットを空にすること。README.md 参照
     Properties:
       BucketName: !Sub "bucket-${AppName}-logs-${AWS::AccountId}-${AWS::Region}"
       PublicAccessBlockConfiguration:
